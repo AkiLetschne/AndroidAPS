@@ -1358,7 +1358,8 @@ class NSClientV3Plugin(
                     BooleanKey.NsClientLogAppStart,
                     BooleanKey.NsClientCreateAnnouncementsFromErrors,
                     BooleanKey.NsClientCreateAnnouncementsFromCarbsReq,
-                    BooleanKey.NsClientSlowSync
+                    BooleanKey.NsClientSlowSync,
+                    StringKey.NsClientNewProfilesFrom
                 )
             )
         ),

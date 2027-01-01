@@ -117,6 +117,8 @@
     <string name="pref_title_ns_slow_sync">Use slow sync</string>
     <string name="pref_title_ns_allow_client_control">Allow client control</string>
     <string name="pref_summary_ns_allow_client_control">Let paired clients send signed commands over Nightscout. Turn it off to stop them without removing them. While it is on, this phone keeps a WebSocket connection to Nightscout open, which uses more battery.</string>
+    <string name="pref_title_ns_new_profiles_from">Take new profiles from</string>
+    <string name="pref_summary_ns_new_profiles_from">Name of the Nightscout subject that may add profiles to this phone (Nightscout → Admin Tools → Subjects). Only a profile with a new name is added. Your profiles are not changed, and the new one is not activated. Leave it empty to take none.</string>
 
     <!-- OpenHumans preferences -->
     <string name="pref_title_openhumans_wifi_only">WiFi only</string>

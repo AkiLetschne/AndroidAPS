@@ -3,17 +3,26 @@ package app.aaps.plugins.sync.nsclientV3
 import app.aaps.core.data.model.BCR
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.model.ICfg
+import app.aaps.core.data.model.PS
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.model.TrendArrow
 import app.aaps.core.data.time.T
+import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.insulin.InsulinType
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.nsclient.NSClientRepository
 import app.aaps.core.interfaces.nsclient.StoreDataForDb
+import app.aaps.core.interfaces.profile.ProfileErrorType
+import app.aaps.core.interfaces.profile.ProfileValidationError
+import app.aaps.core.interfaces.profile.SingleProfile
 import app.aaps.core.interfaces.source.NSClientSource
 import app.aaps.core.interfaces.sync.DataSyncSelector
 import app.aaps.core.interfaces.sync.NsClient
 import app.aaps.core.keys.LongNonKey
+import app.aaps.core.keys.StringKey
+import app.aaps.core.keys.StringNonKey
+import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.keys.interfaces.TextRef.Companion.withArgs
 import app.aaps.core.nssdk.localmodel.entry.Direction
 import app.aaps.core.nssdk.interfaces.NSAndroidClient
 import app.aaps.core.nssdk.localmodel.entry.NSMbgV3
@@ -32,6 +41,10 @@ import app.aaps.core.nssdk.localmodel.treatment.NSTemporaryBasal
 import app.aaps.core.nssdk.localmodel.treatment.NSTemporaryTarget
 import app.aaps.core.nssdk.localmodel.treatment.NSTreatment
 import app.aaps.core.nssdk.mapper.toNSTreatment
+import app.aaps.core.objects.extensions.singleBlock
+import app.aaps.core.objects.extensions.singleTargetBlock
+import app.aaps.core.ui.CoreUiStrings
+import app.aaps.plugins.sync.SyncStrings
 import app.aaps.plugins.sync.nsclientV3.extensions.toNSBolusWizard
 import app.aaps.plugins.sync.nsclientV3.extensions.toNSTherapyEvent
 import app.aaps.shared.tests.TestBaseWithProfile
@@ -40,6 +53,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -48,7 +62,9 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mock
 import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argThat
+import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
@@ -63,6 +79,9 @@ class NsIncomingDataProcessorTest : TestBaseWithProfile() {
         /** The subject (token name) this master writes with, and one of an earlier phone. */
         const val MASTER = "aaps-master"
         const val OLD_MASTER = "old-phone"
+
+        /** The subject a master takes new profiles from. */
+        const val WRITER = "profile-writer"
     }
 
     private lateinit var processor: NsIncomingDataProcessor
@@ -74,6 +93,7 @@ class NsIncomingDataProcessorTest : TestBaseWithProfile() {
     @Mock lateinit var nsClientRepository: NSClientRepository
     @Mock lateinit var nsClient: NsClient
     @Mock lateinit var dataSyncSelector: DataSyncSelector
+    @Mock lateinit var persistenceLayer: PersistenceLayer
     private val nsiCfg = NSICfg(insulinLabel = "Fake", insulinEndTime = 9 * 3600 * 1000, insulinPeakTime = 60 * 60 * 1000, concentration = 1.0)
 
     @BeforeEach
@@ -83,6 +103,7 @@ class NsIncomingDataProcessorTest : TestBaseWithProfile() {
         // Default NSClient to be enabled
         whenever(nsClientSource.isEnabled()).thenReturn(true)
         whenever(nsClient.dataSyncSelector).thenReturn(dataSyncSelector)
+        whenever(preferences.get(StringKey.NsClientNewProfilesFrom)).thenReturn("")
 
         fullSyncSources = FullSyncSources(aapsLogger, config, nsClientRepository)
         processor = NsIncomingDataProcessor(
@@ -99,7 +120,8 @@ class NsIncomingDataProcessorTest : TestBaseWithProfile() {
             notificationManager = notificationManager,
             nsClientRepository = nsClientRepository,
             rh = baseText,
-            fullSyncSources = fullSyncSources
+            fullSyncSources = fullSyncSources,
+            persistenceLayer = persistenceLayer
         )
     }
 
@@ -619,6 +641,175 @@ class NsIncomingDataProcessorTest : TestBaseWithProfile() {
         // Profiles arrive from the master over the sync channel; taking the Nightscout copy as well
         // would give one list two writers, fighting through LocalProfileLastChange.
         verifyBlocking(profileRepository, never()) { loadFromNs(any()) }
+    }
+
+    // ---- A master takes one new profile of the chosen writer ----
+
+    private fun localProfile(name: String) = SingleProfile(
+        name = name, mgdl = true, ic = singleBlock(15.0), isf = singleBlock(100.0), basal = singleBlock(0.1), target = singleTargetBlock(110.0, 120.0)
+    )
+
+    /** A master with the profile "Summer" that takes new profiles of [WRITER]. */
+    private fun masterThatTakesNewProfiles() = runBlocking {
+        whenever(config.AAPSCLIENT).thenReturn(false)
+        whenever(preferences.get(StringKey.NsClientNewProfilesFrom)).thenReturn(WRITER)
+        whenever(preferences.get(LongNonKey.LocalProfileLastChange)).thenReturn(now - T.days(1).msecs())
+        whenever(preferences.get(StringNonKey.AutomationEvents)).thenReturn("")
+        whenever(preferences.get(StringNonKey.SceneDefinitions)).thenReturn("[]")
+        whenever(profileFunction.getOriginalProfileName()).thenReturn("Summer")
+        whenever(profileRepository.profiles).thenReturn(MutableStateFlow(listOf(localProfile("Summer"))))
+        whenever(profileRepository.copyFrom(any(), any())).thenAnswer { localProfile(it.getArgument(1)) }
+        whenever(profileRepository.add(any())).thenReturn(Result.success(Unit))
+    }
+
+    private fun profileRecord(vararg names: String, subject: String? = WRITER, createdAt: Long = now): JsonObject {
+        val values = getValidProfileStore().getData().getValue("store").jsonObject.getValue(TESTPROFILENAME)
+        return JsonObject(
+            mapOf(
+                "subject" to JsonPrimitive(subject),
+                "created_at" to JsonPrimitive(dateUtil.toISOString(createdAt)),
+                "store" to JsonObject(names.associateWith { values })
+            )
+        )
+    }
+
+    private fun verifyNotAdded() {
+        verifyBlocking(profileRepository, never()) { add(any()) }
+        verifyBlocking(profileRepository, never()) { loadFromNs(any()) }
+    }
+
+    private fun verifyNewProfileNotification(text: TextRef) =
+        verify(notificationManager).post(eq(NotificationId.NEW_PROFILE_FROM_NS), eq(text), any(), any(), any(), any(), anyOrNull(), any(), anyOrNull())
+
+    private fun verifyNoNewProfileNotification() =
+        verify(notificationManager, never()).post(eq(NotificationId.NEW_PROFILE_FROM_NS), any<TextRef>(), any(), any(), any(), any(), anyOrNull(), any(), anyOrNull())
+
+    @Test
+    fun `a master adds the new profile of the chosen writer and says so`() = runTest {
+        masterThatTakesNewProfiles()
+
+        processor.processProfile(profileRecord("Summer", "Evening"), doFullSync = false)
+
+        verifyBlocking(profileRepository, times(1)) { add(argThat { name == "Evening" }) }
+        verifyBlocking(profileRepository, never()) { loadFromNs(any()) }
+        verifyBlocking(profileRepository, never()) { replace(any(), any()) }
+        // AAPS has to upload its own list after this, so the record is not acknowledged.
+        verify(dataSyncSelector, never()).profileReceived(any())
+        verifyNewProfileNotification(SyncStrings.ns_new_profile_added.withArgs("Evening"))
+    }
+
+    @Test
+    fun `a master takes no new profile when no writer is chosen`() = runTest {
+        masterThatTakesNewProfiles()
+        whenever(preferences.get(StringKey.NsClientNewProfilesFrom)).thenReturn("")
+
+        processor.processProfile(profileRecord("Summer", "Evening"), doFullSync = false)
+        processor.processProfile(profileRecord("Summer", "Evening", subject = ""), doFullSync = false)
+        processor.processProfile(profileRecord("Summer", "Evening", subject = null), doFullSync = false)
+
+        verifyNotAdded()
+        verifyNoNewProfileNotification()
+    }
+
+    @Test
+    fun `a master takes no new profile of another writer`() = runTest {
+        masterThatTakesNewProfiles()
+
+        processor.processProfile(profileRecord("Summer", "Evening", subject = "website"), doFullSync = false)
+        processor.processProfile(profileRecord("Summer", "Evening", subject = null), doFullSync = false)
+
+        verifyNotAdded()
+        verifyNoNewProfileNotification()
+    }
+
+    /** Known names only: changed values in the record do not matter. */
+    @Test
+    fun `a master does not change a profile it has`() = runTest {
+        masterThatTakesNewProfiles()
+
+        processor.processProfile(profileRecord("Summer"), doFullSync = false)
+
+        verifyNotAdded()
+        verifyNoNewProfileNotification()
+    }
+
+    /** The user may have deleted the profile since. A whole second is no exception here, unlike in a full sync. */
+    @Test
+    fun `a master takes no new profile from a list older than its own`() = runTest {
+        masterThatTakesNewProfiles()
+        whenever(preferences.get(LongNonKey.LocalProfileLastChange)).thenReturn(now)
+
+        processor.processProfile(profileRecord("Summer", "Evening", createdAt = now), doFullSync = false)
+        processor.processProfile(profileRecord("Summer", "Evening", createdAt = now - T.secs(1).msecs()), doFullSync = false)
+
+        verifyNotAdded()
+        verifyNoNewProfileNotification()
+    }
+
+    @Test
+    fun `a master refuses two new profiles at once`() = runTest {
+        masterThatTakesNewProfiles()
+
+        processor.processProfile(profileRecord("Summer", "Evening", "Deleted"), doFullSync = false)
+
+        verifyNotAdded()
+        verifyNewProfileNotification(SyncStrings.ns_new_profile_not_single.withArgs("Evening, Deleted"))
+    }
+
+    /** With such a name the new values could take effect without the user. */
+    @Test
+    fun `a master refuses a new profile whose name is still in use`() = runTest {
+        masterThatTakesNewProfiles()
+        // Both are deleted on the phone: the temporary profile that runs, and the permanent one below it.
+        whenever(profileFunction.getOriginalProfileName()).thenReturn("Temporary")
+        val permanent = mock<PS>()
+        whenever(permanent.profileName).thenReturn("Permanent")
+        whenever(persistenceLayer.getPermanentProfileSwitchActiveAt(any())).thenReturn(permanent)
+        // An action is a JSON text inside the JSON text of the event, so its quotes are escaped.
+        whenever(preferences.get(StringNonKey.AutomationEvents)).thenReturn("""[{"actions":["{\"data\":{\"profileToSwitchTo\":\"Automated \\\"light\\\"\"}}"]}]""")
+        whenever(preferences.get(StringNonKey.SceneDefinitions)).thenReturn("""[{"actions":[{"profileName":"Sport \"hard\""}]}]""")
+
+        for (name in listOf("Temporary", "Permanent", "Automated \"light\"", "Sport \"hard\"")) {
+            processor.processProfile(profileRecord("Summer", name), doFullSync = false)
+            verifyNewProfileNotification(SyncStrings.ns_new_profile_name_in_use.withArgs(name))
+        }
+
+        verifyNotAdded()
+    }
+
+    @Test
+    fun `a master refuses an invalid new profile`() = runTest {
+        masterThatTakesNewProfiles()
+        whenever(profileRepository.validateStructured(any())).thenReturn(listOf(ProfileValidationError(ProfileErrorType.BASAL, "basal")))
+
+        processor.processProfile(profileRecord("Summer", "Evening"), doFullSync = false)
+
+        verifyNotAdded()
+        verifyNewProfileNotification(CoreUiStrings.invalid_profile_not_accepted.withArgs("Evening"))
+    }
+
+    /** Without units the values mean nothing, so the profile cannot be read. */
+    @Test
+    fun `a master refuses a new profile it cannot read`() = runTest {
+        masterThatTakesNewProfiles()
+        val record = JsonObject(profileRecord() + ("store" to JsonObject(mapOf("Evening" to JsonObject(emptyMap())))))
+
+        processor.processProfile(record, doFullSync = false)
+
+        verifyNotAdded()
+        verifyNewProfileNotification(CoreUiStrings.invalid_profile_not_accepted.withArgs("Evening"))
+    }
+
+    /** Only the master decides which profiles exist. */
+    @Test
+    fun `a paired client adds no new profile`() = runTest {
+        masterThatTakesNewProfiles()
+        whenever(config.AAPSCLIENT).thenReturn(true)
+        whenever(nsClient.masterOrPairedClientFlow).thenReturn(MutableStateFlow(true))
+
+        processor.processProfile(profileRecord("Summer", "Evening"), doFullSync = false)
+
+        verifyNotAdded()
     }
 
     // ---- A Full sync on a master takes only what an AAPS master wrote ----
