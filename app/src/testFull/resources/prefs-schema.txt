@@ -320,6 +320,7 @@ ns_extended_bolus_last_synced_id|NsclientLongKey|false
 ns_food_last_sync|NsclientLongKey|false
 ns_glucose_value_last_sync|NsclientLongKey|false
 ns_log_app_started_event|BooleanKey|true
+ns_new_profiles_from|StringKey|true
 ns_profile_store_last_synced_timestamp|NsclientLongKey|false
 ns_profile_switch_last_synced_id|NsclientLongKey|false
 ns_running_mode_last_synced_id|NsclientLongKey|false

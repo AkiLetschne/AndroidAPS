@@ -128,6 +128,9 @@
     <string name="ns_alarm_options">Alarm options</string>
     <string name="ns_alarms_need_websocket">Works only when client control is on or Nightscout is the BG source. Only then does the phone keep a WebSocket connection to Nightscout.</string>
     <string name="ns_remote_control_options">Remote control</string>
+    <string name="ns_new_profile_added" comment="%1$s=name of the profile">New profile from Nightscout: %1$s. It is not active.</string>
+    <string name="ns_new_profile_name_in_use" comment="%1$s=name of the profile">Profile %1$s from Nightscout was not added. The running profile, an automation or a scene still uses this name.</string>
+    <string name="ns_new_profile_not_single" comment="%1$s=names of the profiles, separated by commas">No profile from Nightscout was added. Only one new profile at a time is possible, but these are new: %1$s</string>
 
     <!-- Tidepool -->
     <string name="summary_tidepool_dev_servers">If enabled, uploads will go to test servers instead of the regular ones</string>

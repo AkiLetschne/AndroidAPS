@@ -7,6 +7,7 @@ import app.aaps.core.data.model.ICfg
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.time.T
 import app.aaps.core.interfaces.configuration.Config
+import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.insulin.InsulinType
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
@@ -26,7 +27,10 @@ import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.BooleanNonKey
 import app.aaps.core.keys.LongNonKey
+import app.aaps.core.keys.StringKey
+import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.keys.interfaces.TextRef.Companion.withArgs
 import app.aaps.core.nssdk.localmodel.entry.NSMbgV3
 import app.aaps.core.nssdk.localmodel.entry.NSSgvV3
 import app.aaps.core.nssdk.localmodel.food.NSFood
@@ -42,6 +46,7 @@ import app.aaps.core.nssdk.localmodel.treatment.NSTemporaryTarget
 import app.aaps.core.nssdk.localmodel.treatment.NSTherapyEvent
 import app.aaps.core.nssdk.localmodel.treatment.NSTreatment
 import app.aaps.core.ui.CoreUiStrings
+import app.aaps.plugins.sync.SyncStrings
 import app.aaps.plugins.sync.nsclientV3.extensions.toBolus
 import app.aaps.plugins.sync.nsclientV3.extensions.toBolusCalculatorResult
 import app.aaps.plugins.sync.nsclientV3.extensions.toCAL
@@ -58,6 +63,8 @@ import app.aaps.plugins.sync.nsclientV3.extensions.toTherapyEvent
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -79,7 +86,8 @@ class NsIncomingDataProcessor(
     private val notificationManager: NotificationManager,
     private val nsClientRepository: NSClientRepository,
     private val rh: TextResolver,
-    private val fullSyncSources: FullSyncSources
+    private val fullSyncSources: FullSyncSources,
+    private val persistenceLayer: PersistenceLayer
 ) {
 
     /**
@@ -334,7 +342,8 @@ class NsIncomingDataProcessor(
      * channel, and accepting the Nightscout copy as well would give two writers for one list, fighting
      * through [LongNonKey.LocalProfileLastChange]. An **unpaired client** has no other source and needs
      * profiles to display and calculate with, so it keeps accepting them (read-only — it cannot edit).
-     * A **master** takes it only in a Full sync, which is how a new main phone gets the profiles.
+     * A **master** takes it only in a Full sync, which is how a new main phone gets the profiles. Outside of it a
+     * master takes at most one new profile, see [addNewProfile].
      */
     suspend fun processProfile(profileJson: JsonObject, doFullSync: Boolean) {
         val accept =
@@ -357,6 +366,59 @@ class NsIncomingDataProcessor(
                 }
                 aapsLogger.debug(LTag.PROFILE, "Received profileStore: $profileJson")
             }
+        } else if (!config.AAPSCLIENT && !doFullSync) addNewProfile(profileJson)
+    }
+
+    /** The websocket and the REST load can bring the same record at the same time. */
+    private val newProfileMutex = Mutex()
+
+    /**
+     * Adds the one new profile of a record written by the subject in [StringKey.NsClientNewProfilesFrom]. Never
+     * changes, removes or activates a profile. The user gets a notification with the result.
+     *
+     * It is a local change, so AAPS uploads its own list after it. That is also why the record must not be
+     * acknowledged with `profileReceived`.
+     */
+    private suspend fun addNewProfile(profileJson: JsonObject) = newProfileMutex.withLock {
+        val writer = preferences.get(StringKey.NsClientNewProfilesFrom).trim()
+        if (writer.isEmpty() || (profileJson["subject"] as? JsonPrimitive)?.contentOrNull != writer) return@withLock
+        val store = profileStoreProvider().with(profileJson)
+        // An older list can hold a profile that the user deleted or renamed since.
+        if (store.getStartDate() <= preferences.get(LongNonKey.LocalProfileLastChange)) return@withLock
+        val newNames = store.getProfileList().map { it.toString() } - profileRepository.profiles.value.map { it.name }.toSet()
+        if (newNames.isEmpty()) return@withLock
+
+        val name = newNames.first()
+        val profile = store.getSpecificProfile(name)?.let { profileRepository.copyFrom(it, name) }
+        val result = when {
+            newNames.size > 1                                                             -> SyncStrings.ns_new_profile_not_single.withArgs(newNames.joinToString())
+            isProfileNameInUse(name)                                                      -> SyncStrings.ns_new_profile_name_in_use.withArgs(name)
+            profile == null || profileRepository.validateStructured(profile).isNotEmpty() -> CoreUiStrings.invalid_profile_not_accepted.withArgs(name)
+            else                                                                          -> {
+                profileRepository.add(profile).onFailure {
+                    aapsLogger.error(LTag.PROFILE, "Cannot store the new profile from NS", it)
+                    return@withLock
+                }
+                SyncStrings.ns_new_profile_added.withArgs(name)
+            }
         }
+        notificationManager.post(NotificationId.NEW_PROFILE_FROM_NS, result)
+    }
+
+    /**
+     * Whether something still points to [name], although no profile has it: the running profile or the permanent
+     * one below it after a delete or rename (a scene and an automation that change the percentage look them up by
+     * name), or an automation or a scene that names it. A new profile with that name would then take effect
+     * without the user.
+     *
+     * Automations and scenes are searched as text, so a name that is only part of another text is refused too. The
+     * text is JSON inside JSON, so it is compared without the backslashes that escape quotes.
+     */
+    private suspend fun isProfileNameInUse(name: String): Boolean {
+        fun String.withoutEscapes() = replace("\\", "")
+        return name == profileFunction.getOriginalProfileName() ||
+            name == persistenceLayer.getPermanentProfileSwitchActiveAt(dateUtil.now())?.profileName ||
+            name.withoutEscapes() in preferences.get(StringNonKey.AutomationEvents).withoutEscapes() ||
+            name.withoutEscapes() in preferences.get(StringNonKey.SceneDefinitions).withoutEscapes()
     }
 }

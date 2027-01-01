@@ -230,6 +230,14 @@ enum class StringKey(
         isPassword = true,
         validator = StringValidator.minLength(17)
     ),
+    /** Whose new profiles a master takes: the Nightscout subject that wrote them. Empty means nobody's. */
+    NsClientNewProfilesFrom(
+        key = "ns_new_profiles_from",
+        defaultValue = "",
+        title = KeysStrings.pref_title_ns_new_profiles_from,
+        summary = KeysStrings.pref_summary_ns_new_profiles_from,
+        visibility = ElementVisibility { !it.isClient }
+    ),
 
     ;
 
